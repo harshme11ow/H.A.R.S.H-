@@ -1,11 +1,72 @@
 #include <Arduino.h>
 #include "driver/twai.h"
 
+struct BenchSignal {
+  uint8_t pid;
+  const char *name;
+};
+
+constexpr BenchSignal benchSignals[] = {
+  {0x0D, "Speed"}, {0x0C, "RPM"}, {0x0B, "Boost"},
+  {0x04, "Load"}, {0x2F, "Fuel"}, {0x42, "Voltage"}
+};
+constexpr uint8_t BENCH_SIGNAL_COUNT = sizeof(benchSignals) / sizeof(benchSignals[0]);
+
+uint8_t pausedSignals = 0;
+bool allFramesPaused = false;
 bool canReady = false;
+bool attemptedSinceReport = false;
 bool acknowledgedSinceReport = false;
 uint32_t rejectedSinceReport = 0;
 esp_err_t lastTransmitError = ESP_OK;
 unsigned long lastCanReport = 0;
+
+void printBenchControls() {
+  Serial.println("Send a key to control dummy ECU telemetry");
+  for (uint8_t i = 0; i < BENCH_SIGNAL_COUNT; ++i) {
+    Serial.printf("%c  Toggle %s (%s)\n", '1' + i, benchSignals[i].name,
+                  (pausedSignals & (1U << i)) ? "paused" : "enabled");
+  }
+  Serial.printf("p  Toggle the full stream (%s)\n", allFramesPaused ? "paused" : "streaming");
+  Serial.println("r  Restore all readings");
+  Serial.println("?  Show controls and current settings");
+}
+
+void handleBenchCommand(int command) {
+  if (command >= '1' && command < '1' + BENCH_SIGNAL_COUNT) {
+    const uint8_t index = command - '1';
+    const uint8_t bit = 1U << index;
+    pausedSignals ^= bit;
+    Serial.printf("%s %s\n", benchSignals[index].name, (pausedSignals & bit) ? "paused" : "enabled");
+    return;
+  }
+
+  switch (command) {
+    case 'p':
+      allFramesPaused = !allFramesPaused;
+      Serial.println(allFramesPaused ? "Full stream paused" : "Stream resumed with individual settings");
+      break;
+    case 'r':
+      pausedSignals = 0;
+      allFramesPaused = false;
+      Serial.println("All readings enabled");
+      break;
+    case '?':
+      printBenchControls();
+      break;
+  }
+}
+
+bool shouldSendFrame(uint8_t pid) {
+  if (allFramesPaused) return false;
+
+  for (uint8_t i = 0; i < BENCH_SIGNAL_COUNT; ++i) {
+    if (pid == benchSignals[i].pid) {
+      return (pausedSignals & (1U << i)) == 0;
+    }
+  }
+  return true;
+}
 
 void setup() {
   Serial.begin(115200);
@@ -32,6 +93,7 @@ void setup() {
 
   canReady = true;
   Serial.println("CAN ready at 500 kbps");
+  printBenchControls();
 }
 
 void serviceCanAlerts() {
@@ -54,23 +116,27 @@ void serviceCanAlerts() {
 }
 
 void sendOBDFrame(uint8_t pid, uint8_t dataA, uint8_t dataB = 0) {
-  twai_message_t message = {};
-  message.identifier = 0x7E8;
-  message.data_length_code = 8;
-  // A missing ACK must not leave an old sample retrying ahead of fresh ones.
-  message.ss = 1;
-  // RPM and voltage carry two data bytes. The remaining PIDs carry one.
-  message.data[0] = (pid == 0x0C || pid == 0x42) ? 4 : 3;
-  message.data[1] = 0x41;
-  message.data[2] = pid;
-  message.data[3] = dataA;
-  message.data[4] = dataB;
+  if (shouldSendFrame(pid)) {
+    twai_message_t message = {};
+    message.identifier = 0x7E8;
+    message.data_length_code = 8;
+    // A missing ACK must not leave an old sample retrying ahead of fresh ones.
+    message.ss = 1;
+    // RPM and voltage carry two data bytes. The remaining PIDs carry one.
+    message.data[0] = (pid == 0x0C || pid == 0x42) ? 4 : 3;
+    message.data[1] = 0x41;
+    message.data[2] = pid;
+    message.data[3] = dataA;
+    message.data[4] = dataB;
 
-  const esp_err_t result = twai_transmit(&message, 0);
-  if (result != ESP_OK) {
-    ++rejectedSinceReport;
-    lastTransmitError = result;
+    attemptedSinceReport = true;
+    const esp_err_t result = twai_transmit(&message, 0);
+    if (result != ESP_OK) {
+      ++rejectedSinceReport;
+      lastTransmitError = result;
+    }
   }
+  // Keep the sweep cadence and service recovery even when frames are paused.
   delay(5);
   serviceCanAlerts();
 }
@@ -82,12 +148,17 @@ void reportCanStatus() {
 
   twai_status_info_t status;
   if (twai_get_status_info(&status) == ESP_OK) {
-    Serial.printf("CAN TX ACK seen=%s, rejected/s=%lu (%s), failed total=%lu, TX error counter=%lu\n",
-                  acknowledgedSinceReport ? "yes" : "no",
+    const char *ackStatus = "n/a";
+    if (attemptedSinceReport) {
+      ackStatus = acknowledgedSinceReport ? "yes" : "no";
+    }
+    Serial.printf("CAN TX mode=%s, ACK seen=%s, rejected/s=%lu (%s), failed total=%lu, TX error counter=%lu\n",
+                  allFramesPaused ? "paused" : "streaming", ackStatus,
                   static_cast<unsigned long>(rejectedSinceReport), esp_err_to_name(lastTransmitError),
                   static_cast<unsigned long>(status.tx_failed_count),
                   static_cast<unsigned long>(status.tx_error_counter));
   }
+  attemptedSinceReport = false;
   acknowledgedSinceReport = false;
   rejectedSinceReport = 0;
   lastTransmitError = ESP_OK;
@@ -97,6 +168,10 @@ void loop() {
   if (!canReady) {
     delay(100);
     return;
+  }
+
+  for (uint8_t i = 0; i < 8 && Serial.available() > 0; ++i) {
+    handleBenchCommand(Serial.read());
   }
 
   // Use millis() to generate smooth sine waves for realistic sweeping gauges
